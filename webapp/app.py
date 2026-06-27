@@ -12,8 +12,8 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 
-from extract import extract_from_dwg
-from prompt import DEFAULT_STYLE, build_prompt
+from webapp.extract import extract_from_dwg
+from webapp.prompt import DEFAULT_STYLE, build_prompt
 
 app = FastAPI(title="DWG → Prompt")
 
