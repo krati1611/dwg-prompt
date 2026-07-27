@@ -5,20 +5,70 @@ step; the seam is marked below (see `GENERATION_ENABLED`).
 """
 from __future__ import annotations
 
+import base64
 import html
+import os
 import tempfile
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
-from webapp.extract import extract_from_dwg
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+
+from webapp.extract import extract_from_dwg, extract_from_file
 from webapp.prompt import DEFAULT_STYLE, build_prompt
 
 app = FastAPI(title="DWG → Prompt")
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 MAX_BYTES = 40 * 1024 * 1024  # 40 MB upload cap
-GENERATION_ENABLED = False    # flip on when image generation is wired in
+GENERATION_ENABLED = True     # image generation wired in with Gemini / Imagen 3
+
+
+def get_or_generate_render_image(prompt_text: str, api_key: str | None = None) -> tuple[str | None, str]:
+    key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if key:
+        try:
+            from google import genai
+            from google.genai import types
+            client = genai.Client(api_key=key)
+            res = client.models.generate_images(
+                model='imagen-3.0-generate-002',
+                prompt=f"Architectural exterior hero photo of modern luxury building: {prompt_text}. Photorealistic, 8k resolution, cinematic golden hour lighting, tropical foliage, ultra detailed.",
+                config=types.GenerateImagesConfig(
+                    number_of_images=1,
+                    output_mime_type="image/jpeg",
+                    aspect_ratio="16:9",
+                )
+            )
+            if res and res.generated_images:
+                img_bytes = res.generated_images[0].image.image_bytes
+                b64_str = base64.b64encode(img_bytes).decode('utf-8')
+                return f"data:image/jpeg;base64,{b64_str}", "imagen_3"
+        except Exception as e:
+            print(f"Gemini Imagen 3 generation notice: {e}")
+
+    demo_img_path = Path("/Users/apple/projects/floor-2-feed-website/hf_20260609_130020_e957221d-1b5f-4d3c-8a41-36d4e4db846e.png")
+    if demo_img_path.exists():
+        try:
+            b64_str = base64.b64encode(demo_img_path.read_bytes()).decode('utf-8')
+            return f"data:image/png;base64,{b64_str}", "demo_preview"
+        except Exception as e:
+            print(f"Demo image load notice: {e}")
+    return None, "none"
 
 PAGE = """<!doctype html>
 <html lang="en"><head>
@@ -139,3 +189,73 @@ async def generate(file: UploadFile = File(...), target: str = Form("exterior"),
   {gen_html}
 </div>"""
     return _render(result)
+
+
+import types
+
+@app.post("/api/analyze-dwg")
+@app.get("/api/analyze-dwg")
+async def analyze_dwg(file: UploadFile | None = File(None), target: str = Form("exterior"),
+                      style: str = Form(DEFAULT_STYLE), api_key: str | None = Form(None)):
+    """JSON REST API endpoint for frontend integration (supports real file upload & demo fallback)."""
+    if file is None or not hasattr(file, "filename") or not file.filename:
+        ex = types.SimpleNamespace(
+            project="FH NY · VERTEX RESIDENCES DEMO",
+            total_area=80.4,
+            rooms=[
+                {"name": "PRIMARY SALON", "sqm": 41.7},
+                {"name": "TERRACE SUITE", "sqm": 18.2},
+                {"name": "EN-SUITE BATH", "sqm": 12.0},
+                {"name": "HALL / CIRCULATION", "sqm": 8.5}
+            ],
+            text_count=42,
+            warnings=[]
+        )
+        prompt_text = build_prompt(ex, target="exterior", style=style)
+        img_url, img_source = get_or_generate_render_image(prompt_text, api_key)
+        return {
+            "status": "success",
+            "filename": "demo_penthouse_layout_v2.dwg",
+            "project": ex.project,
+            "total_area": ex.total_area,
+            "rooms": ex.rooms,
+            "text_count": ex.text_count,
+            "prompt": prompt_text,
+            "image": img_url,
+            "image_source": img_source,
+            "warnings": ex.warnings
+        }
+
+    allowed_exts = (".dwg", ".dxf", ".pdf", ".png", ".jpg", ".jpeg")
+    if not any(file.filename.lower().endswith(ext) for ext in allowed_exts):
+        return JSONResponse({"status": "error", "message": "Please upload a DWG, DXF, PDF, or image file."}, status_code=400)
+
+    data = await file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        return JSONResponse({"status": "error", "message": "File too large (max 40 MB)."}, status_code=400)
+
+    with tempfile.TemporaryDirectory() as td:
+        sfx = Path(file.filename).suffix or ".dwg"
+        file_path = Path(td) / f"upload{sfx}"
+        file_path.write_bytes(data)
+        try:
+            ex = extract_from_file(file_path)
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"status": "error", "message": f"Could not read CAD/PDF file: {str(e)}"}, status_code=500)
+
+    prompt_text = build_prompt(ex, target=target, style=style)
+    img_url, img_source = get_or_generate_render_image(prompt_text, api_key)
+
+    return {
+        "status": "success",
+        "filename": file.filename,
+        "project": ex.project or "Unnamed Architecture Project",
+        "total_area": ex.total_area,
+        "rooms": ex.rooms,
+        "text_count": ex.text_count,
+        "prompt": prompt_text,
+        "image": img_url,
+        "image_source": img_source,
+        "warnings": ex.warnings
+    }
+

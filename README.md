@@ -18,7 +18,7 @@ python3 -m venv .venv
 
 ## Run locally
 ```bash
-.venv/bin/uvicorn app:app --app-dir webapp --host 127.0.0.1 --port 8077
+.venv/bin/uvicorn webapp.app:app --host 127.0.0.1 --port 8077
 # open http://127.0.0.1:8077
 ```
 
